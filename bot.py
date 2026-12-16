@@ -9,6 +9,7 @@ import threading
 from typing import Tuple
 
 from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -82,6 +83,10 @@ web_app = FastAPI()
 @web_app.get("/")
 def read_root():
     return {"status": "ok", "bot": "running"}
+
+@web_app.get("/ping")
+def ping_endpoint():
+    return PlainTextResponse("OK", status_code=200)
 
 @web_app.get("/sms-webhook")
 def sms_webhook_get():
