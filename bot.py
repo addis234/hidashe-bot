@@ -10,7 +10,13 @@ from typing import Tuple
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -38,15 +44,17 @@ except Exception:
 
 # -------------------------------------------------------------
 # CONFIGURATIONS & ENVIRONMENT VARIABLES
-# ------------------------------------------------------------
+# -------------------------------------------------------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "6722504980"))
 
 CHANNEL_USERNAME = -1003865662998
+TICKET_PRICE = 50
+REFERRAL_BONUS = 10
 
 # የተጠቃሚዎች ክፍያ የሚፈጽሙባቸው ትክክለኛ መረጃዎች
 MY_CBE_NAME = "Melkam Enyew Belete"
-CBE_ACC = "1000462638454"
+MY_CBE_ACC = "1000462638454"
 
 MY_TELEBIRR_NAME = "Addis"
 MY_TELEBIRR_ACC = "0981212774"
@@ -56,9 +64,8 @@ USED_TXNS_FILE = "used_txns.json"
 
 (
     DEPOSIT_METHOD,
-    DEPOSIT_AMOUNT,
+    DEPOSIT_TICKET_COUNT,
     DEPOSIT_PHONE,
-    DEPOSIT_REF_CODE,
     DEPOSIT_PROOF,
     TRANSFER_TARGET_ID,
     TRANSFER_AMOUNT,
@@ -67,6 +74,7 @@ USED_TXNS_FILE = "used_txns.json"
     WITHDRAW_ACCOUNT_INFO,
     WITHDRAW_AMOUNT,
     WITHDRAW_PIN,
+    WALLET_TICKET_COUNT,
 ) = range(12)
 
 logging.basicConfig(
@@ -80,17 +88,21 @@ db_lock = threading.Lock()
 # -------------------------------------------------------------
 web_app = FastAPI()
 
+
 @web_app.get("/")
 def read_root():
     return {"status": "ok", "bot": "running"}
+
 
 @web_app.get("/ping")
 def ping_endpoint():
     return PlainTextResponse("OK", status_code=200)
 
+
 @web_app.get("/sms-webhook")
 def sms_webhook_get():
     return "Webhook active"
+
 
 @web_app.post("/sms-webhook")
 async def sms_webhook_post(request: Request):
@@ -102,10 +114,7 @@ async def sms_webhook_post(request: Request):
     if BOT_TOKEN and ADMIN_ID:
         telegram_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
         message = f"አዲስ SMS ደርሷል!\n\nከ: {sender}\nመልእክት: {text}\nቀን: {date}"
-        payload = {
-            "chat_id": ADMIN_ID,
-            "text": message
-        }
+        payload = {"chat_id": ADMIN_ID, "text": message}
         try:
             requests.post(telegram_url, json=payload, timeout=5)
         except Exception as e:
@@ -113,9 +122,11 @@ async def sms_webhook_post(request: Request):
 
     return {"status": "success"}
 
+
 def run_web_server():
     port = int(os.environ.get("PORT", 8080))
     uvicorn.run(web_app, host="0.0.0.0", port=port, log_level="warning")
+
 
 # -------------------------------------------------------------
 # DATABASE MANAGEMENT
@@ -129,6 +140,7 @@ def load_used_txns() -> set:
             return set()
     return set()
 
+
 def save_used_txn(txn_id: str):
     used_txns.add(txn_id)
     with db_lock:
@@ -138,7 +150,9 @@ def save_used_txn(txn_id: str):
         except Exception as e:
             logging.error(f"Error saving txns: {e}")
 
+
 used_txns = load_used_txns()
+
 
 def load_db() -> dict:
     if os.path.exists(DB_FILE):
@@ -147,7 +161,7 @@ def load_db() -> dict:
                 data = json.load(f)
             parsed_db = {}
             for k, v in data.items():
-                if k.isdigit() or (k.startswith('-') and k[1:].isdigit()):
+                if k.isdigit() or (k.startswith("-") and k[1:].isdigit()):
                     parsed_db[int(k)] = v
                 else:
                     parsed_db[k] = v
@@ -157,6 +171,7 @@ def load_db() -> dict:
             return {"users": {}, "current_round": "round_1", "history": []}
     return {"users": {}, "current_round": "round_1", "history": []}
 
+
 def save_db():
     with db_lock:
         try:
@@ -165,6 +180,7 @@ def save_db():
         except Exception as e:
             logging.error(f"Error saving DB: {e}")
 
+
 database_root = load_db()
 
 if "users" not in database_root:
@@ -172,17 +188,112 @@ if "users" not in database_root:
     database_root = {
         "current_round": "round_1",
         "history": [],
-        "users": old_data
+        "users": old_data,
     }
     save_db()
 
 users_db = database_root["users"]
 
+
+def ensure_user_record(user_id: int, first_name: str = "ተጠቃሚ"):
+    if user_id not in users_db:
+        users_db[user_id] = {
+            "first_name": first_name,
+            "wallet_balance": 0,
+            "pin": None,
+            "ref_code": generate_ref_code(user_id),
+            "referred_by": None,
+            "referral_rewarded": False,
+            "tickets": {},
+            "referred_count": 0,
+            "phone": None,
+        }
+    else:
+        users_db[user_id]["first_name"] = first_name
+        if "tickets" not in users_db[user_id]:
+            users_db[user_id]["tickets"] = {}
+        if not users_db[user_id].get("ref_code"):
+            users_db[user_id]["ref_code"] = generate_ref_code(user_id)
+        users_db[user_id].setdefault("referred_by", None)
+        users_db[user_id].setdefault("referral_rewarded", False)
+        users_db[user_id].setdefault("referred_count", 0)
+
+
+def get_round_tickets_list(user_data: dict, current_round: str) -> list:
+    user_tickets = user_data.get("tickets", {})
+    if isinstance(user_tickets, list):
+        return user_tickets
+    if isinstance(user_tickets, dict):
+        return list(user_tickets.get(current_round, []))
+    return []
+
+
+def add_tickets_to_user(user_id: int, current_round: str, count: int) -> list:
+    if "tickets" not in users_db[user_id]:
+        users_db[user_id]["tickets"] = {}
+    if isinstance(users_db[user_id]["tickets"], list):
+        old_list = users_db[user_id]["tickets"]
+        users_db[user_id]["tickets"] = {current_round: old_list}
+
+    round_list = users_db[user_id]["tickets"].setdefault(current_round, [])
+    created = []
+    for _ in range(count):
+        tkt_no = generate_ticket_number()
+        round_list.append(tkt_no)
+        created.append(tkt_no)
+
+    if not users_db[user_id].get("ref_code"):
+        users_db[user_id]["ref_code"] = generate_ref_code(user_id)
+
+    return created
+
+
+async def process_referral_reward(
+    buyer_id: int, context: ContextTypes.DEFAULT_TYPE
+):
+    buyer_data = users_db.get(buyer_id, {})
+    referrer_id = buyer_data.get("referred_by")
+    already_rewarded = buyer_data.get("referral_rewarded", False)
+
+    if not referrer_id or already_rewarded or referrer_id == buyer_id:
+        return None
+
+    if referrer_id not in users_db:
+        return None
+
+    users_db[referrer_id]["wallet_balance"] = (
+        users_db[referrer_id].get("wallet_balance", 0) + REFERRAL_BONUS
+    )
+    users_db[referrer_id]["referred_count"] = (
+        users_db[referrer_id].get("referred_count", 0) + 1
+    )
+    users_db[buyer_id]["referral_rewarded"] = True
+
+    total_invited = users_db[referrer_id]["referred_count"]
+    new_balance = users_db[referrer_id]["wallet_balance"]
+
+    try:
+        await context.bot.send_message(
+            chat_id=referrer_id,
+            text=(
+                f"በሪፈራል ሊንክዎ የገባ ሰው ትኬት ስለቆረጠ {REFERRAL_BONUS} ETB ኮሚሽን ወደ ዋሌትዎ ገቢ ሆኗል!\n\n"
+                f"እስካሁን የጋበዙት ሰው ብዛት፦ {total_invited} ሰው\n"
+                f"አጠቃላይ የዋሌት ባላንስዎ፦ {new_balance} ETB"
+            ),
+        )
+    except Exception as e:
+        logging.error(f"Referral Notify Error: {e}")
+
+    return referrer_id
+
+
 def generate_ref_code(user_id: int) -> str:
     return f"REF{user_id}"
 
+
 def generate_ticket_number() -> str:
     return "TKT" + "".join(random.choices(string.digits, k=6))
+
 
 def get_main_keyboard():
     keyboard = [
@@ -198,6 +309,7 @@ def get_main_keyboard():
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
+
 # -------------------------------------------------------------
 # AUTOMATIC BACKUP TO ADMIN
 # -------------------------------------------------------------
@@ -212,6 +324,7 @@ async def backup_database_to_admin(context: ContextTypes.DEFAULT_TYPE):
                 )
     except Exception as e:
         logging.error(f"Backup Error: {e}")
+
 
 # -------------------------------------------------------------
 # VERIFICATION LOGIC
@@ -232,7 +345,7 @@ def verify_receipt_text(
     if not re.search(amount_pattern, text):
         return (
             False,
-            "ገንዘቡን አላስገቡም እባክዎ ገንዘቡን ገቢ በማድረግ ትኬትዎን ይውሰዱ!",
+            f"ገንዘቡን አላስገቡም ወይም የተላከው መጠን ከሚጠበቀው ({expected_amount} ETB) ጋር አይመሳሰልም! እባክዎ ትክክለኛውን መጠን ገቢ ያድርጉ።",
         )
 
     txn_match = re.search(r"\b(FT[A-Za-z0-9]{8,10}|[A-Za-z0-9]{10,12})\b", text)
@@ -247,33 +360,30 @@ def verify_receipt_text(
 
     return True, "ማረጋገጫው ተሳክቷል!"
 
+
 # -------------------------------------------------------------
 # COMMAND & MENU HANDLERS
 # -------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     first_name = update.effective_user.first_name or "ተጠቃሚ"
+    is_new_user = user_id not in users_db
 
-    # በ referral link የመጣ ኮድ ካለ ለጊዜው መያዝ (ትኬት ሲቆርጥ ብቻ ኮሚሽን ይሰጣል)
-    if context.args and user_id not in users_db:
-        context.user_data["invited_by"] = context.args[0].strip()
+    ensure_user_record(user_id, first_name)
 
-    if user_id not in users_db:
-        users_db[user_id] = {
-            "first_name": first_name,
-            "wallet_balance": 0,
-            "pin": None,
-            "ref_code": None,
-            "tickets": {},
-            "referred_count": 0,
-            "phone": None,
-        }
-        save_db()
-    else:
-        users_db[user_id]["first_name"] = first_name
-        if "tickets" not in users_db[user_id]:
-            users_db[user_id]["tickets"] = {}
-        save_db()
+    if context.args:
+        ref_param = context.args[0].strip()
+        if ref_param.startswith("REF") and ref_param[3:].isdigit():
+            ref_uid = int(ref_param[3:])
+            if (
+                ref_uid != user_id
+                and ref_uid in users_db
+                and not users_db[user_id].get("referred_by")
+                and is_new_user
+            ):
+                users_db[user_id]["referred_by"] = ref_uid
+
+    save_db()
 
     await update.message.reply_text(
         "እንኳን ወደ ህዳሴ ዲጂታል ሎተሪ በደህና መጡ!\n\n"
@@ -286,6 +396,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "ለአካውንትዎ ደህንነት ሲባል ለወደፊት ገንዘብ ሲልኩና ሲያወጡ የሚያገለግልዎትን ባለ 4 አሃዝ የሚስጥር ቁጥር (PIN) ያስገቡ፦"
         )
+
 
 async def general_text_handler(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -306,6 +417,7 @@ async def general_text_handler(
                 "የሚስጥር ቁጥር ባለ 4 አሃዝ ቁጥር መሆን አለበት (ምሳሌ፦ 1234)። እባክዎን እንደገና ያስገቡ፦"
             )
 
+
 async def show_rewards(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         "የሽልማት ዝርዝር፦\n\n"
@@ -323,63 +435,84 @@ async def show_rewards(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(msg)
 
+
 async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    first_name = update.effective_user.first_name or "ተጠቃሚ"
 
-    if user_id not in users_db:
-        users_db[user_id] = {
-            "first_name": update.effective_user.first_name or "ተጠቃሚ",
-            "wallet_balance": 0,
-            "pin": None,
-            "ref_code": None,
-            "tickets": {},
-            "referred_count": 0,
-            "phone": None,
-        }
-        save_db()
+    ensure_user_record(user_id, first_name)
+    save_db()
 
     user_data = users_db.get(user_id, {})
     balance = user_data.get("wallet_balance", 0)
-    ref_code = user_data.get("ref_code")
+    ref_code = user_data.get("ref_code") or generate_ref_code(user_id)
+    referred_count = user_data.get("referred_count", 0)
+
+    bot_username = context.bot.username
+    ref_link = (
+        f"https://t.me/{bot_username}?start={ref_code}"
+        if bot_username
+        else ref_code
+    )
 
     current_round = database_root.get("current_round", "round_1")
-    user_tickets_dict = user_data.get("tickets", {})
+    round_tickets = get_round_tickets_list(user_data, current_round)
+    tickets_count = len(round_tickets)
 
-    if isinstance(user_tickets_dict, list):
-        tickets = len(user_tickets_dict)
+    if round_tickets:
+        tickets_lines = "\n".join(f"• {tkt}" for tkt in round_tickets)
     else:
-        tickets = len(user_tickets_dict.get(current_round, []))
-
-    ref_display = f"{ref_code}" if ref_code else "ትኬት ሲቆርጡ የሚሰጥዎት ይሆናል"
-    bot_username = context.bot.username
-    ref_link_line = (
-        f"\nየሪፈራል ሊንክ፦ https://t.me/{bot_username}?start={ref_code}"
-        if (ref_code and bot_username)
-        else ""
-    )
+        tickets_lines = "እስካሁን ትኬት አልቆረጡም"
 
     msg = (
         f"የእርስዎ አካውንት መረጃ\n\n"
         f"የእርስዎ ID፦ {user_id}\n"
         f"የዋሌት መጠን፦ {balance} ETB\n"
-        f"የቆረጡት ትኬት ብዛት ({current_round})፦ {tickets}\n"
-        f"የእርስዎ ሪፈራል ኮድ፦ {ref_display}{ref_link_line}"
+        f"የቆረጡት ትኬት ብዛት ({current_round})፦ {tickets_count}\n"
+        f"የትኬት ቁጥሮች ({current_round})፦\n{tickets_lines}\n\n"
+        f"የጋበዙት ሰው ብዛት፦ {referred_count} ሰው\n"
+        f"የእርስዎ ሪፈራል ኮድ፦ {ref_code}\n"
+        f"የሪፈራል ሊንክ፦ {ref_link}"
     )
     await update.message.reply_text(msg)
 
+
 # -------------------------------------------------------------
-# 🎟 TICKET BUYING FLOW
+# 🎟 TICKET BUYING FLOW (WALLET OR DEPOSIT)
 # -------------------------------------------------------------
 async def start_buy_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [
-        [InlineKeyboardButton("CBE Birr / Bank", callback_data="dep_CBE")],
-        [InlineKeyboardButton("Telebirr", callback_data="dep_Telebirr")],
-    ]
+    user_id = update.effective_user.id
+    first_name = update.effective_user.first_name or "ተጠቃሚ"
+    ensure_user_record(user_id, first_name)
+    save_db()
+
+    balance = users_db[user_id].get("wallet_balance", 0)
+    keyboard = []
+    if balance >= TICKET_PRICE:
+        max_tickets = balance // TICKET_PRICE
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    f"💼 ከዋሌት ቁረጥ (ቀሪ፦ {balance} ETB / እስከ {max_tickets} ትኬት)",
+                    callback_data="dep_WALLET",
+                )
+            ]
+        )
+    keyboard.append(
+        [InlineKeyboardButton("CBE Birr / Bank", callback_data="dep_CBE")]
+    )
+    keyboard.append(
+        [InlineKeyboardButton("Telebirr", callback_data="dep_Telebirr")]
+    )
+
     await update.message.reply_text(
-        "እባክዎን ክፍያ የሚፈጽሙበትን መንገድ ይምረጡ፦",
+        f"የአንድ ትኬት ዋጋ፦ {TICKET_PRICE} ETB\n"
+        f"የአሁኑ ዋሌት ባላንስ፦ {balance} ETB\n\n"
+        "እባክዎን ትኬት የሚቆርጡበትን መንገድ ይምረጡ፦",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
     return DEPOSIT_METHOD
+
 
 async def deposit_method_selected(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -389,72 +522,166 @@ async def deposit_method_selected(
     method = query.data.replace("dep_", "")
     context.user_data["dep_method"] = method
 
-    await query.edit_message_text(
-        f"የመረጡት መንገድ፦ {method}\n\nእባክዎን ለትኬቱ የሚከፍሉትን የብር መጠን በቁጥር ብቻ ያስገቡ፦"
-    )
-    return DEPOSIT_AMOUNT
+    if method == "WALLET":
+        user_id = query.from_user.id
+        balance = users_db.get(user_id, {}).get("wallet_balance", 0)
+        max_tickets = balance // TICKET_PRICE
+        if max_tickets < 1:
+            await query.edit_message_text(
+                f"በዋሌትዎ በቂ ባላንስ የለዎትም ({balance} ETB)። እባክዎን በ CBE ወይም Telebirr ይክፈሉ።"
+            )
+            return ConversationHandler.END
 
-async def deposit_amount_received(
+        await query.edit_message_text(
+            f"የመረጡት መንገድ፦ ከዋሌት (ቀሪ፦ {balance} ETB)\n"
+            f"የአንድ ትኬት ዋጋ፦ {TICKET_PRICE} ETB (ከፍተኛ ብዛት፦ {max_tickets})\n\n"
+            "መቁረጥ የሚፈልጉትን የትኬት ብዛት በቁጥር ያስገቡ (ለምሳሌ፦ 1)፦"
+        )
+        return WALLET_TICKET_COUNT
+
+    await query.edit_message_text(
+        f"የመረጡት መንገድ፦ {method}\n"
+        f"የአንድ ትኬት ዋጋ፦ {TICKET_PRICE} ETB\n\n"
+        "መቁረጥ የሚፈልጉትን የትኬት ብዛት በቁጥር ያስገቡ (ለምሳሌ፦ 1፣ 2፣ 3...)፦"
+    )
+    return DEPOSIT_TICKET_COUNT
+
+
+async def wallet_ticket_count_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     text = update.message.text.strip()
-    if not text.isdigit():
+    if not text.isdigit() or int(text) < 1:
         await update.message.reply_text(
-            "እባክዎን የብር መጠን በቁጥር ብቻ ያስገቡ፦"
+            "እባክዎን የትኬት ብዛት ከ 1 በላይ የሆነ ቁጥር ብቻ ያስገቡ (ለምሳሌ፦ 1)፦"
         )
-        return DEPOSIT_AMOUNT
+        return WALLET_TICKET_COUNT
 
-    context.user_data["dep_amount"] = int(text)
-    await update.message.reply_text("እባክዎን የስልክ ቁጥርዎን ያስገቡ፦")
+    ticket_count = int(text)
+    total_cost = ticket_count * TICKET_PRICE
+    user_id = update.effective_user.id
+    first_name = update.effective_user.first_name or "ተጠቃሚ"
+    ensure_user_record(user_id, first_name)
+
+    current_bal = users_db[user_id].get("wallet_balance", 0)
+    if total_cost > current_bal:
+        max_tickets = current_bal // TICKET_PRICE
+        await update.message.reply_text(
+            f"ለ {ticket_count} ትኬት {total_cost} ETB ያስፈልጋል፣ ነገር ግን በዋሌትዎ ያለው {current_bal} ETB ነው (እስከ {max_tickets} ትኬት መቁረጥ ይችላሉ)።\n"
+            "እባክዎን ትክክለኛውን የትኬት ብዛት እንደገና ያስገቡ፦"
+        )
+        return WALLET_TICKET_COUNT
+
+    users_db[user_id]["wallet_balance"] = current_bal - total_cost
+    current_round = database_root.get("current_round", "round_1")
+    created_tickets = add_tickets_to_user(user_id, current_round, ticket_count)
+    ref_owner_id = await process_referral_reward(user_id, context)
+    save_db()
+
+    tickets_bullet_list = "\n".join(f"• {t}" for t in created_tickets)
+    total_round_tickets = len(
+        get_round_tickets_list(users_db[user_id], current_round)
+    )
+    remaining_bal = users_db[user_id]["wallet_balance"]
+    my_ref_code = users_db[user_id]["ref_code"]
+
+    await update.message.reply_text(
+        f"ከዋሌትዎ {total_cost} ETB ተቀንሶ ትኬትዎ ተቆርጧል!\n\n"
+        f"አሁን የቆረጡት ትኬት ብዛት፦ {ticket_count}\n"
+        f"የትኬት ቁጥሮች ({current_round})፦\n{tickets_bullet_list}\n\n"
+        f"በዚህ ዙር አጠቃላይ የትኬት ብዛትዎ፦ {total_round_tickets}\n"
+        f"ቀሪ የዋሌት ባላንስዎ፦ {remaining_bal} ETB\n"
+        f"የእርስዎ ሪፈራል ኮድ፦ {my_ref_code}\n\n"
+        "መልካም እድል!",
+        reply_markup=get_main_keyboard(),
+    )
+
+    try:
+        admin_msg = (
+            f"ከዋሌት ትኬት ተቆርጧል!\n\n"
+            f"ተጠቃሚ ID፦ {user_id}\n"
+            f"የተቆረጠ ብዛት፦ {ticket_count} ({total_cost} ETB)\n"
+            f"የትኬት ቁጥሮች ({current_round})፦ {', '.join(created_tickets)}\n"
+            f"ቀሪ ባላንስ፦ {remaining_bal} ETB"
+        )
+        if ref_owner_id:
+            admin_msg += f"\nሪፈራል የጋበዘው፦ {ref_owner_id} ({REFERRAL_BONUS} ETB ተከፍሏል)"
+        await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg)
+    except Exception as e:
+        logging.error(f"Admin Notify Error: {e}")
+
+    return ConversationHandler.END
+
+
+async def deposit_ticket_count_received(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    text = update.message.text.strip()
+    if not text.isdigit() or int(text) < 1:
+        await update.message.reply_text(
+            "እባክዎን መቁረጥ የሚፈልጉትን የትኬት ብዛት ከ 1 በላይ በቁጥር ብቻ ያስገቡ (ለምሳሌ፦ 1)፦"
+        )
+        return DEPOSIT_TICKET_COUNT
+
+    ticket_count = int(text)
+    total_amount = ticket_count * TICKET_PRICE
+    context.user_data["dep_ticket_count"] = ticket_count
+    context.user_data["dep_amount"] = total_amount
+
+    await update.message.reply_text(
+        f"የመረጡት የትኬት ብዛት፦ {ticket_count} ትኬት\n"
+        f"ጠቅላላ የሚከፍሉት መጠን ({ticket_count} × {TICKET_PRICE} ETB)፦ {total_amount} ETB\n\n"
+        "እባክዎን የስልክ ቁጥርዎን ያስገቡ፦"
+    )
     return DEPOSIT_PHONE
+
 
 async def deposit_phone_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     context.user_data["dep_phone"] = update.message.text.strip()
-    await update.message.reply_text(
-        "ከተጋበዙ የሪፈራል ኮድ ያስገቡ (ከሌለዎት 'skip' ብለው ይጻፉ)፦"
-    )
-    return DEPOSIT_REF_CODE
-
-async def deposit_ref_code_received(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
-    text = update.message.text.strip()
-    context.user_data["dep_ref_code"] = None if text.lower() == "skip" else text
 
     method = context.user_data.get("dep_method", "CBE")
-    amount = context.user_data.get("dep_amount", 0)
+    ticket_count = context.user_data.get("dep_ticket_count", 1)
+    amount = context.user_data.get("dep_amount", TICKET_PRICE)
 
     if method == "CBE":
         payment_info = (
-            f"የክፍያ መረጃ (ንግድ ባንክ)\n\n"
-            f"መጠን፦ {amount} ETB\n"
+            f"የክፍያ መረጃ (ንግድ ባንክ / CBE)\n\n"
+            f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
+            f"ጠቅላላ መጠን፦ {amount} ETB\n"
             f"የአካውንት ቁጥር፦ {MY_CBE_ACC}\n"
             f"የአካውንት ስም፦ {MY_CBE_NAME}"
         )
     else:
         payment_info = (
-            f"የክፍያ መረጃ (ቴሌብር)\n\n"
-            f"መጠን፦ {amount} ETB\n"
+            f"የክፍያ መረጃ (ቴሌብር / Telebirr)\n\n"
+            f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
+            f"ጠቅላላ መጠን፦ {amount} ETB\n"
             f"ስልክ ቁጥር፦ {MY_TELEBIRR_ACC}\n"
             f"ስም፦ {MY_TELEBIRR_NAME}"
         )
 
     await update.message.reply_text(
         f"{payment_info}\n\n"
-        f"እባክዎን ክፍያውን ፈጽመው የባንኩን/ቴሌብርን SMS ጽሁፍ ወይም ደረሰኝ (Photo) እዚህ ይላኩ፦"
+        f"እባክዎን {amount} ETB ክፍያውን ፈጽመው የባንኩን/ቴሌብርን SMS ጽሁፍ ወይም ደረሰኝ (Photo) እዚህ ይላኩ፦"
     )
     return DEPOSIT_PROOF
+
 
 async def deposit_proof_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     user_id = update.effective_user.id
-    expected_amount = context.user_data.get("dep_amount", 0)
+    first_name = update.effective_user.first_name or "ተጠቃሚ"
+    ensure_user_record(user_id, first_name)
+
+    ticket_count = context.user_data.get("dep_ticket_count", 1)
+    expected_amount = context.user_data.get(
+        "dep_amount", ticket_count * TICKET_PRICE
+    )
     method = context.user_data.get("dep_method", "CBE")
     phone = context.user_data.get("dep_phone")
-    used_ref_code = context.user_data.get("dep_ref_code")
 
     extracted_text = ""
 
@@ -492,60 +719,26 @@ async def deposit_proof_received(
         await update.message.reply_text(msg)
         return DEPOSIT_PROOF
 
-    ticket_no = generate_ticket_number()
-    users_db[user_id]["wallet_balance"] += expected_amount
     users_db[user_id]["phone"] = phone
 
     current_round = database_root.get("current_round", "round_1")
-    if "tickets" not in users_db[user_id]:
-        users_db[user_id]["tickets"] = {}
-    if isinstance(users_db[user_id]["tickets"], list):
-        old_list = users_db[user_id]["tickets"]
-        users_db[user_id]["tickets"] = {current_round: old_list}
-
-    users_db[user_id]["tickets"].setdefault(current_round, []).append(ticket_no)
-
-    if not users_db[user_id].get("ref_code"):
-        users_db[user_id]["ref_code"] = generate_ref_code(user_id)
-
-    my_ref_code = users_db[user_id]["ref_code"]
-    bot_username = context.bot.username
-    my_ref_link = (
-        f"https://t.me/{bot_username}?start={my_ref_code}"
-        if bot_username
-        else my_ref_code
-    )
-
-    effective_ref = used_ref_code or context.user_data.get("invited_by")
-
-    ref_owner_id = None
-    if effective_ref:
-        for uid, udata in users_db.items():
-            if udata.get("ref_code") == effective_ref and int(uid) != user_id:
-                ref_owner_id = uid
-                users_db[uid]["wallet_balance"] += 10
-                users_db[uid]["referred_count"] = (
-                    users_db[uid].get("referred_count", 0) + 1
-                )
-                try:
-                    await context.bot.send_message(
-                        chat_id=uid,
-                        text="በሪፈራል ሊንክ/ኮድዎ ሌላ ሰው ትኬት ስለቆረጠ 10 ETB ኮሚሽን ወደ ዋሌትዎ ገቢ ሆኗል!",
-                    )
-                except Exception:
-                    pass
-                break
-
-    if ref_owner_id is not None:
-        context.user_data.pop("invited_by", None)
+    created_tickets = add_tickets_to_user(user_id, current_round, ticket_count)
+    ref_owner_id = await process_referral_reward(user_id, context)
 
     save_db()
 
+    my_ref_code = users_db[user_id]["ref_code"]
+    tickets_bullet_list = "\n".join(f"• {t}" for t in created_tickets)
+    total_round_tickets = len(
+        get_round_tickets_list(users_db[user_id], current_round)
+    )
+
     await update.message.reply_text(
-        f"ክፍያዎ ተረጋግጦ ትኬትዎ ተቆርጧል!\n\n"
-        f"የእጣ ቁጥር ({current_round})፦ {ticket_no}\n"
-        f"የእርስዎ ሪፈራል ኮድ፦ {my_ref_code}\n"
-        f"የእርስዎ ሪፈራል ሊንክ፦\n{my_ref_link}\n\n"
+        f"ክፍያዎ ({expected_amount} ETB) ተረጋግጦ ትኬትዎ ተቆርጧል!\n\n"
+        f"አሁን የቆረጡት ትኬት ብዛት፦ {ticket_count}\n"
+        f"የትኬት ቁጥሮች ({current_round})፦\n{tickets_bullet_list}\n\n"
+        f"በዚህ ዙር አጠቃላይ የትኬት ብዛትዎ፦ {total_round_tickets}\n"
+        f"የእርስዎ ሪፈራል ኮድ፦ {my_ref_code}\n\n"
         f"መልካም እድል!",
         reply_markup=get_main_keyboard(),
     )
@@ -555,26 +748,25 @@ async def deposit_proof_received(
             f"አዲስ ትኬት ተቆርጧል!\n\n"
             f"ተጠቃሚ ID፦ {user_id}\n"
             f"ስልክ፦ {phone}\n"
-            f"የተከፈለ መጠን፦ {expected_amount} ETB\n"
-            f"የእጣ ቁጥር ({current_round})፦ {ticket_no}"
+            f"የተከፈለ መጠን፦ {expected_amount} ETB ({ticket_count} ትኬት)\n"
+            f"የእጣ ቁጥሮች ({current_round})፦ {', '.join(created_tickets)}"
         )
         if ref_owner_id:
-            admin_msg += f"\nሪፈራል የተጠቀመው ከ፦ {ref_owner_id} (10 ETB ተከፍሏል)"
+            admin_msg += f"\nሪፈራል የጋበዘው፦ {ref_owner_id} ({REFERRAL_BONUS} ETB ተከፍሏል)"
 
-        await context.bot.send_message(
-            chat_id=ADMIN_ID, text=admin_msg
-        )
+        await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg)
 
         with open(DB_FILE, "rb") as doc:
             await context.bot.send_document(
                 chat_id=ADMIN_ID,
                 document=doc,
-                caption=f"ባክአፕ (አዲስ ትኬት፦ {ticket_no})",
+                caption=f"ባክአፕ ({ticket_count} አዲስ ትኬት)",
             )
     except Exception as e:
         logging.error(f"Admin Notify Error: {e}")
 
     return ConversationHandler.END
+
 
 # -------------------------------------------------------------
 # 🔄 P2P TRANSFER FLOW
@@ -584,6 +776,7 @@ async def start_transfer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "እባክዎን ገንዘብ የሚልኩለትን ሰው የቴሌግራም ID ያስገቡ፦"
     )
     return TRANSFER_TARGET_ID
+
 
 async def transfer_target_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -612,6 +805,7 @@ async def transfer_target_received(
     await update.message.reply_text("ማስተላለፍ የሚፈልጉትን የብር መጠን ያስገቡ፦")
     return TRANSFER_AMOUNT
 
+
 async def transfer_amount_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -637,6 +831,7 @@ async def transfer_amount_received(
         "ሂደቱን ለማረጋገጥ የሚስጥር ቁጥርዎን (PIN) ያስገቡ፦"
     )
     return TRANSFER_PIN
+
 
 async def transfer_pin_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -679,6 +874,7 @@ async def transfer_pin_received(
 
     return ConversationHandler.END
 
+
 # -------------------------------------------------------------
 # 💸 WITHDRAWAL FLOW
 # -------------------------------------------------------------
@@ -693,6 +889,7 @@ async def start_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     return WITHDRAW_METHOD
 
+
 async def withdraw_method_selected(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -706,12 +903,14 @@ async def withdraw_method_selected(
     )
     return WITHDRAW_ACCOUNT_INFO
 
+
 async def withdraw_account_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     context.user_data["withdraw_acc_info"] = update.message.text.strip()
     await update.message.reply_text("ማውጣት የሚፈልጉትን የብር መጠን ያስገቡ፦")
     return WITHDRAW_AMOUNT
+
 
 async def withdraw_amount_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -738,6 +937,7 @@ async def withdraw_amount_received(
         "ሂደቱን ለማረጋገጥ የሚስጥር ቁጥርዎን (PIN) ያስገቡ፦"
     )
     return WITHDRAW_PIN
+
 
 async def withdraw_pin_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -778,13 +978,12 @@ async def withdraw_pin_received(
             f"የአካውንት መረጃ፦ {acc_info}\n"
             f"የተጠቃሚው ቀሪ ባላንስ፦ {remaining_bal} ETB"
         )
-        await context.bot.send_message(
-            chat_id=ADMIN_ID, text=admin_msg
-        )
+        await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg)
     except Exception as e:
         logging.error(f"Withdraw Admin Notify Error: {e}")
 
     return ConversationHandler.END
+
 
 # -------------------------------------------------------------
 # 📢 AUTOMATIC CHANNEL POSTS
@@ -797,18 +996,13 @@ async def post_channel_updates(context: ContextTypes.DEFAULT_TYPE):
     for uid, udata in users_db.items():
         name = udata.get("first_name", "ተጠቃሚ")
         ref_cnt = udata.get("referred_count", 0)
-        earned = ref_cnt * 10
+        earned = ref_cnt * REFERRAL_BONUS
         if ref_cnt > 0:
             top_referrers.append(
                 f"• {name} ➡️ {ref_cnt} ሰው ያስቆረጠ ({earned} ETB የሰራ)"
             )
 
-        user_tickets = udata.get("tickets", {})
-        if isinstance(user_tickets, list):
-            t_count = len(user_tickets)
-        else:
-            t_count = len(user_tickets.get(current_round, []))
-
+        t_count = len(get_round_tickets_list(udata, current_round))
         if t_count > 0:
             ticket_buyers.append(f"• {name} (የቲኬት ብዛት፦ {t_count})")
 
@@ -829,7 +1023,7 @@ async def post_channel_updates(context: ContextTypes.DEFAULT_TYPE):
                 if ticket_buyers
                 else ""
             )
-            + "እርስዎም ትኬት በመቁረጥ የሪፈራል ኮድዎን በማጋራት በ 1 ሰው 10 ETB መስራት ይችላሉ!\n"
+            + f"እርስዎም ትኬት በመቁረጥ የሪፈራል ሊንክዎን በማጋራት በ 1 ሰው {REFERRAL_BONUS} ETB መስራት ይችላሉ!\n"
             "የሎተሪ አወጣጥ ሂደቱ በቅርቡ በቻናላችን ላይቭ (Live) ይተላለፋል!"
         ),
         (
@@ -839,9 +1033,9 @@ async def post_channel_updates(context: ContextTypes.DEFAULT_TYPE):
         ),
         (
             "ያለ ምንም ካፒታል በሪፈራል ብቻ ብር መስራት ይፈልጋሉ?\n\n"
-            "1️⃣ ቦቱን ይክፈቱ እና የሪፈራል ኮድዎን ይውሰዱ።\n"
+            "1️⃣ ቦቱን ይክፈቱ እና የሪፈራል ሊንክዎን ይውሰዱ።\n"
             "2️⃣ ለጓደኞችዎ እና በየግሩፑ ያጋሩ።\n"
-            "3️⃣ በኮድዎ እያንዳንዱ ሰው ትኬት ሲቆርጥ 10 ETB ወደ ዋሌትዎ ገቢ ይሆናል!\n\n"
+            f"3️⃣ በሊንክዎ ገብቶ እያንዳንዱ ሰው ትኬት ሲቆርጥ {REFERRAL_BONUS} ETB ወደ ዋሌትዎ ገቢ ይሆናል!\n\n"
             "ይፍጠኑ! አሁኑኑ ማጋራት ይጀምሩ!"
         ),
     ]
@@ -856,6 +1050,7 @@ async def post_channel_updates(context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logging.error(f"Channel Broadcast Error: {e}")
 
+
 # -------------------------------------------------------------
 # 🎲 LOTTERY DRAWING & ADMIN COMMANDS
 # -------------------------------------------------------------
@@ -867,14 +1062,7 @@ async def draw_winner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     all_tickets = []
 
     for uid, udata in users_db.items():
-        user_tickets = udata.get("tickets", {})
-
-        round_tickets = []
-        if isinstance(user_tickets, list):
-            round_tickets = user_tickets
-        elif isinstance(user_tickets, dict):
-            round_tickets = user_tickets.get(current_round, [])
-
+        round_tickets = get_round_tickets_list(udata, current_round)
         for tkt in round_tickets:
             all_tickets.append(
                 (
@@ -919,11 +1107,13 @@ async def draw_winner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logging.error(f"Winner Broadcast Error: {e}")
 
-    database_root["history"].append({
-        "round_name": current_round,
-        "winner_ticket": winning_ticket,
-        "winner_id": winner_uid
-    })
+    database_root["history"].append(
+        {
+            "round_name": current_round,
+            "winner_ticket": winning_ticket,
+            "winner_id": winner_uid,
+        }
+    )
 
     round_num = int(current_round.replace("round_", "")) + 1
     database_root["current_round"] = f"round_{round_num}"
@@ -933,6 +1123,7 @@ async def draw_winner(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"አዲስ ዙር ({database_root['current_round']}) ተጀምሯል! የቀድሞዎቹ ትኬቶች ተዘግተዋል አዲሶቹ ተጠቃሚዎች መሳተፍ ይችላሉ።"
     )
 
+
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
@@ -940,11 +1131,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_round = database_root.get("current_round", "round_1")
     total_tickets = 0
     for udata in users_db.values():
-        ut = udata.get("tickets", {})
-        if isinstance(ut, list):
-            total_tickets += len(ut)
-        elif isinstance(ut, dict):
-            total_tickets += len(ut.get(current_round, []))
+        total_tickets += len(get_round_tickets_list(udata, current_round))
 
     total_users = len(users_db)
 
@@ -955,6 +1142,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"በዚህ ዙር የተቆረጡ ትኬቶች፦ {total_tickets}\n"
     )
     await update.message.reply_text(msg)
+
 
 async def get_backup_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
@@ -968,11 +1156,14 @@ async def get_backup_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("ምንም የዳታቤዝ ፋይል አልተገኘም።")
 
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logging.error(f"Exception while handling an update: {context.error}")
+
 
 # -------------------------------------------------------------
 # MAIN APP SETUP
@@ -1011,22 +1202,22 @@ def main():
             DEPOSIT_METHOD: [
                 CallbackQueryHandler(deposit_method_selected, pattern="^dep_")
             ],
-            DEPOSIT_AMOUNT: [
+            WALLET_TICKET_COUNT: [
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND & ~menu_button_filter,
-                    deposit_amount_received,
+                    wallet_ticket_count_received,
+                )
+            ],
+            DEPOSIT_TICKET_COUNT: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND & ~menu_button_filter,
+                    deposit_ticket_count_received,
                 )
             ],
             DEPOSIT_PHONE: [
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND & ~menu_button_filter,
                     deposit_phone_received,
-                )
-            ],
-            DEPOSIT_REF_CODE: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND & ~menu_button_filter,
-                    deposit_ref_code_received,
                 )
             ],
             DEPOSIT_PROOF: [
@@ -1135,6 +1326,7 @@ def main():
 
     logging.info("ቦቱ መስራት ጀምሯል...")
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
