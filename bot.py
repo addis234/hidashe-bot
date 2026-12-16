@@ -52,7 +52,11 @@ CHANNEL_USERNAME = -1003865662998
 TICKET_PRICE = 50
 REFERRAL_BONUS = 10
 
-# የቴሌብር መረጃዎች (ለተጠቃሚው የሚታየው ስም እና ለ SMS ማረጋገጫ የሚያገለግለው የአባት ስም + ስልክ)
+# ለተጠቃሚው የሚታዩ ስሞች እና ለ SMS/ደረሰኝ ማረጋገጫ የሚያገለግሉ የአባት ስሞች + አካውንቶች
+MY_CBE_DISPLAY_NAME = "Melkam"
+MY_CBE_FATHER_NAME = "Enyew"
+MY_CBE_ACC = "1000462638454"
+
 MY_TELEBIRR_DISPLAY_NAME = "Addis"
 MY_TELEBIRR_FATHER_NAME = "Alemayehu"
 MY_TELEBIRR_ACC = "0981212774"
@@ -343,27 +347,31 @@ async def backup_database_to_admin(context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------------------------------------------------
-# VERIFICATION LOGIC (TELEBIRR + NAME + FATHER NAME + PHONE + AMOUNT + TIME)
+# VERIFICATION LOGIC (CBE & TELEBIRR + FATHER NAME + ACC + AMOUNT + TIME)
 # -------------------------------------------------------------
 def verify_receipt_text(
-    text: str, expected_amount: int
+    text: str, expected_amount: int, method: str
 ) -> Tuple[bool, str]:
     if not text or not text.strip():
         return False, UNPAID_RECEIPT_MSG
 
     clean_text = " ".join(text.lower().split())
+    compact_text = re.sub(r"[\s\-]", "", clean_text)
 
-    first_name_token = MY_TELEBIRR_DISPLAY_NAME.lower()
-    father_name_token = MY_TELEBIRR_FATHER_NAME.lower()
-    expected_acc = MY_TELEBIRR_ACC.lower()
+    if method == "CBE":
+        father_name_token = MY_CBE_FATHER_NAME.lower()
+        expected_acc = MY_CBE_ACC.lower()
+    else:
+        father_name_token = MY_TELEBIRR_FATHER_NAME.lower()
+        expected_acc = MY_TELEBIRR_ACC.lower()
 
-    # በ SMS ውስጥ የስም (Addis) እና የአባት ስም (Alemayehu) እንዲሁም የቴሌብር ስልክ ቁጥር አብረው መኖራቸውን ማረጋገጥ
-    # ሰውየው "Addis" ብቻ ብሎ "Alemayehu" ሳይል ማታለል ቢሞክር ውድቅ ያደርጋል
-    has_first_name = re.search(rf"\b{re.escape(first_name_token)}\b", clean_text) is not None
-    has_father_name = re.search(rf"\b{re.escape(father_name_token)}\b", clean_text) is not None
-    has_acc = expected_acc in re.sub(r"[\s\-]", "", clean_text)
+    # የአባት ስም እና የአካውንት/ስልክ ቁጥር በ SMS/ደረሰኝ ውስጥ መኖራቸውን ማረጋገጥ
+    has_father_name = (
+        re.search(rf"\b{re.escape(father_name_token)}\b", clean_text) is not None
+    )
+    has_acc = expected_acc in compact_text
 
-    if not (has_first_name and has_father_name and has_acc):
+    if not (has_father_name and has_acc):
         return False, UNPAID_RECEIPT_MSG
 
     amount_str = f"{expected_amount:,}"
@@ -503,7 +511,7 @@ async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------------------------------------------------
-# 🎟 TICKET BUYING FLOW (WALLET OR TELEBIRR)
+# 🎟 TICKET BUYING FLOW (WALLET, CBE OR TELEBIRR)
 # -------------------------------------------------------------
 async def start_buy_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -523,6 +531,9 @@ async def start_buy_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             ]
         )
+    keyboard.append(
+        [InlineKeyboardButton("CBE Birr / Bank", callback_data="dep_CBE")]
+    )
     keyboard.append(
         [InlineKeyboardButton("Telebirr", callback_data="dep_Telebirr")]
     )
@@ -550,7 +561,7 @@ async def deposit_method_selected(
         max_tickets = balance // TICKET_PRICE
         if max_tickets < 1:
             await query.edit_message_text(
-                f"በዋሌትዎ በቂ ባላንስ የለዎትም ({balance} ETB)። እባክዎን በ Telebirr ይክፈሉ።"
+                f"በዋሌትዎ በቂ ባላንስ የለዎትም ({balance} ETB)። እባክዎን በ CBE ወይም Telebirr ይክፈሉ።"
             )
             return ConversationHandler.END
 
@@ -562,7 +573,7 @@ async def deposit_method_selected(
         return WALLET_TICKET_COUNT
 
     await query.edit_message_text(
-        f"የመረጡት መንገድ፦ Telebirr\n"
+        f"የመረጡት መንገድ፦ {method}\n"
         f"የአንድ ትኬት ዋጋ፦ {TICKET_PRICE} ETB\n\n"
         "መቁረጥ የሚፈልጉትን የትኬት ብዛት በቁጥር ያስገቡ (ለምሳሌ፦ 1፣ 2፣ 3...)፦"
     )
@@ -660,20 +671,30 @@ async def deposit_phone_received(
 
     context.user_data["dep_phone"] = phone_input
 
+    method = context.user_data.get("dep_method", "CBE")
     ticket_count = context.user_data.get("dep_ticket_count", 1)
     amount = context.user_data.get("dep_amount", TICKET_PRICE)
 
-    payment_info = (
-        f"የክፍያ መረጃ (ቴሌብር / Telebirr)\n\n"
-        f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
-        f"ጠቅላላ መጠን፦ {amount} ETB\n"
-        f"ስልክ ቁጥር፦ {MY_TELEBIRR_ACC}\n"
-        f"ስም፦ {MY_TELEBIRR_DISPLAY_NAME}"
-    )
+    if method == "CBE":
+        payment_info = (
+            f"የክፍያ መረጃ (ንግድ ባንክ / CBE)\n\n"
+            f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
+            f"ጠቅላላ መጠን፦ {amount} ETB\n"
+            f"የአካውንት ቁጥር፦ {MY_CBE_ACC}\n"
+            f"ስም፦ {MY_CBE_DISPLAY_NAME}"
+        )
+    else:
+        payment_info = (
+            f"የክፍያ መረጃ (ቴሌብር / Telebirr)\n\n"
+            f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
+            f"ጠቅላላ መጠን፦ {amount} ETB\n"
+            f"ስልክ ቁጥር፦ {MY_TELEBIRR_ACC}\n"
+            f"ስም፦ {MY_TELEBIRR_DISPLAY_NAME}"
+        )
 
     await update.message.reply_text(
         f"{payment_info}\n\n"
-        f"እባክዎን {amount} ETB ክፍያውን ፈጽመው የቴሌብርን SMS ጽሁፍ ወይም ደረሰኝ (Photo) እዚህ ይላኩ፦"
+        f"እባክዎን {amount} ETB ክፍያውን ፈጽመው የባንኩን/ቴሌብርን SMS ጽሁፍ ወይም ደረሰኝ (Photo) እዚህ ይላኩ፦"
     )
     return DEPOSIT_PROOF
 
@@ -689,6 +710,7 @@ async def deposit_proof_received(
     expected_amount = context.user_data.get(
         "dep_amount", ticket_count * TICKET_PRICE
     )
+    method = context.user_data.get("dep_method", "CBE")
     phone = context.user_data.get("dep_phone")
 
     extracted_text = ""
@@ -723,7 +745,7 @@ async def deposit_proof_received(
         await update.message.reply_text(INVALID_DATA_MSG)
         return DEPOSIT_PROOF
 
-    is_valid, msg = verify_receipt_text(extracted_text, expected_amount)
+    is_valid, msg = verify_receipt_text(extracted_text, expected_amount, method)
 
     if not is_valid:
         await update.message.reply_text(msg)
