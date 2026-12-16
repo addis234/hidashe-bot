@@ -204,13 +204,27 @@ if "users" not in database_root:
 users_db = database_root["users"]
 
 
+def user_has_any_ticket(user_data: dict) -> bool:
+    if user_data.get("has_bought_ticket") is True:
+        return True
+    tickets = user_data.get("tickets", {})
+    if isinstance(tickets, list) and len(tickets) > 0:
+        return True
+    if isinstance(tickets, dict):
+        for round_tickets in tickets.values():
+            if isinstance(round_tickets, list) and len(round_tickets) > 0:
+                return True
+    return False
+
+
 def ensure_user_record(user_id: int, first_name: str = "ተጠቃሚ"):
     if user_id not in users_db:
         users_db[user_id] = {
             "first_name": first_name,
             "wallet_balance": 0,
             "pin": None,
-            "ref_code": generate_ref_code(user_id),
+            "ref_code": None,
+            "has_bought_ticket": False,
             "referred_by": None,
             "referral_rewarded": False,
             "tickets": {},
@@ -221,11 +235,15 @@ def ensure_user_record(user_id: int, first_name: str = "ተጠቃሚ"):
         users_db[user_id]["first_name"] = first_name
         if "tickets" not in users_db[user_id]:
             users_db[user_id]["tickets"] = {}
-        if not users_db[user_id].get("ref_code"):
-            users_db[user_id]["ref_code"] = generate_ref_code(user_id)
         users_db[user_id].setdefault("referred_by", None)
         users_db[user_id].setdefault("referral_rewarded", False)
         users_db[user_id].setdefault("referred_count", 0)
+        has_tkt = user_has_any_ticket(users_db[user_id])
+        users_db[user_id]["has_bought_ticket"] = has_tkt
+        if has_tkt and not users_db[user_id].get("ref_code"):
+            users_db[user_id]["ref_code"] = generate_ref_code(user_id)
+        if not has_tkt:
+            users_db[user_id]["ref_code"] = None
 
 
 def get_round_tickets_list(user_data: dict, current_round: str) -> list:
@@ -251,8 +269,10 @@ def add_tickets_to_user(user_id: int, current_round: str, count: int) -> list:
         round_list.append(tkt_no)
         created.append(tkt_no)
 
-    if not users_db[user_id].get("ref_code"):
-        users_db[user_id]["ref_code"] = generate_ref_code(user_id)
+    if count > 0:
+        users_db[user_id]["has_bought_ticket"] = True
+        if not users_db[user_id].get("ref_code"):
+            users_db[user_id]["ref_code"] = generate_ref_code(user_id)
 
     return created
 
@@ -365,7 +385,6 @@ def verify_receipt_text(
         father_name_token = MY_TELEBIRR_FATHER_NAME.lower()
         expected_acc = MY_TELEBIRR_ACC.lower()
 
-    # የአባት ስም እና የአካውንት/ስልክ ቁጥር በ SMS/ደረሰኝ ውስጥ መኖራቸውን ማረጋገጥ
     has_father_name = (
         re.search(rf"\b{re.escape(father_name_token)}\b", clean_text) is not None
     )
@@ -379,7 +398,6 @@ def verify_receipt_text(
     if not re.search(amount_pattern, text):
         return False, UNPAID_RECEIPT_MSG
 
-    # ሰዓት እና ደቂቃ (HH:MM) በደረሰኙ/SMS ውስጥ መኖሩን ማረጋገጥ
     time_match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", text)
     if not time_match:
         return False, UNPAID_RECEIPT_MSG
@@ -478,15 +496,8 @@ async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_data = users_db.get(user_id, {})
     balance = user_data.get("wallet_balance", 0)
-    ref_code = user_data.get("ref_code") or generate_ref_code(user_id)
     referred_count = user_data.get("referred_count", 0)
-
-    bot_username = context.bot.username
-    ref_link = (
-        f"https://t.me/{bot_username}?start={ref_code}"
-        if bot_username
-        else ref_code
-    )
+    has_ticket = user_has_any_ticket(user_data)
 
     current_round = database_root.get("current_round", "round_1")
     round_tickets = get_round_tickets_list(user_data, current_round)
@@ -497,6 +508,23 @@ async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         tickets_lines = "እስካሁን ትኬት አልቆረጡም"
 
+    if has_ticket:
+        ref_code = user_data.get("ref_code") or generate_ref_code(user_id)
+        bot_username = context.bot.username
+        ref_link = (
+            f"https://t.me/{bot_username}?start={ref_code}"
+            if bot_username
+            else ref_code
+        )
+        referral_section = (
+            f"የእርስዎ ሪፈራል ኮድ፦ {ref_code}\n"
+            f"የሪፈራል ሊንክ፦ {ref_link}"
+        )
+    else:
+        referral_section = (
+            "የሪፈራል ኮድ፦ ገና አልተሰጠዎትም (ቢያንስ 1 ትኬት ሲቆርጡ የሪፈራል ኮድዎ ይሰጥዎታል)"
+        )
+
     msg = (
         f"የእርስዎ አካውንት መረጃ\n\n"
         f"የእርስዎ ID፦ {user_id}\n"
@@ -504,8 +532,7 @@ async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"የቆረጡት ትኬት ብዛት ({current_round})፦ {tickets_count}\n"
         f"የትኬት ቁጥሮች ({current_round})፦\n{tickets_lines}\n\n"
         f"የጋበዙት ሰው ብዛት፦ {referred_count} ሰው\n"
-        f"የእርስዎ ሪፈራል ኮድ፦ {ref_code}\n"
-        f"የሪፈራል ሊንክ፦ {ref_link}"
+        f"{referral_section}"
     )
     await update.message.reply_text(msg)
 
