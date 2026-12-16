@@ -56,7 +56,7 @@ REFERRAL_BONUS = 10
 MY_CBE_NAME = "Melkam Enyew Belete"
 MY_CBE_ACC = "1000462638454"
 
-MY_TELEBIRR_NAME = "Addis"
+MY_TELEBIRR_NAME = "Addis Alemayehu Anteneh"
 MY_TELEBIRR_ACC = "0981212774"
 
 DB_FILE = "users_db.json"
@@ -332,12 +332,19 @@ async def backup_database_to_admin(context: ContextTypes.DEFAULT_TYPE):
 def verify_receipt_text(
     text: str, expected_amount: int, method: str
 ) -> Tuple[bool, str]:
-    clean_text = text.lower()
+    clean_text = " ".join(text.lower().split())
 
-    if "addis" not in clean_text and "melkam" not in clean_text:
+    if method == "CBE":
+        expected_name = MY_CBE_NAME.lower()
+        expected_acc = MY_CBE_ACC.lower()
+    else:
+        expected_name = MY_TELEBIRR_NAME.lower()
+        expected_acc = MY_TELEBIRR_ACC.lower()
+
+    if expected_name not in clean_text or expected_acc not in clean_text:
         return (
             False,
-            "ገንዘቡን አላስገቡም እባክዎ ገንዘቡን ገቢ በማድረግ ትኬትዎን ይውሰዱ!",
+            "የክፍያ መረጃው (ስም ወይም የአካውንት/ስልክ ቁጥር) በደረሰኙ/SMS ውስጥ በትክክል አልተገኘም። እባክዎን በተሰጠው መረጃ መሰረት ገንዘቡን ገቢ አድርገው ትክክለኛውን SMS/ደረሰኝ ይላኩ።",
         )
 
     amount_str = f"{expected_amount:,}"
@@ -345,16 +352,24 @@ def verify_receipt_text(
     if not re.search(amount_pattern, text):
         return (
             False,
-            f"ገንዘቡን አላስገቡም ወይም የተላከው መጠን ከሚጠበቀው ({expected_amount} ETB) ጋር አይመሳሰልም! እባክዎ ትክክለኛውን መጠን ገቢ ያድርጉ።",
+            f"የተከፈለው የብር መጠን ከሚጠበቀው ({expected_amount} ETB) ጋር አይመሳሰልም። እባክዎን ትክክለኛውን መጠን ገቢ አድርገው ደረሰኙን ይላኩ።",
         )
 
-    txn_match = re.search(r"\b(FT[A-Za-z0-9]{8,10}|[A-Za-z0-9]{10,12})\b", text)
+    # ሰዓት እና ደቂቃ (HH:MM) በደረሰኙ/SMS ውስጥ መኖሩን ማረጋገጥ
+    time_match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", text)
+    if not time_match:
+        return (
+            False,
+            "በደረሰኙ ወይም በ SMS ጽሑፍ ውስጥ የክፍያ ሰዓት እና ደቂቃ (ለምሳሌ 10:30) አልተገኘም። እባክዎን ሙሉውን የ SMS ጽሑፍ ይላኩ።",
+        )
+
+    txn_match = re.search(r"\b(FT[A-Za-z0-9]{8,12}|[A-Za-z0-9]{10,14})\b", text)
     if txn_match:
         txn_id = txn_match.group(1).upper()
         if txn_id in used_txns:
             return (
                 False,
-                "ይህ የትራንዛክሽን ቁጥር/ደረሰኝ ቀደም ብሎ ጥቅም ላይ ውሏል!",
+                "ይህ የክፍያ ማረጋገጫ ቀደም ብሎ ጥቅም ላይ ውሏል። እባክዎን አዲስ ክፍያ ፈጽመው ይሞክሩ።",
             )
         save_used_txn(txn_id)
 
