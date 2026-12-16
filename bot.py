@@ -52,12 +52,17 @@ CHANNEL_USERNAME = -1003865662998
 TICKET_PRICE = 50
 REFERRAL_BONUS = 10
 
-# የተጠቃሚዎች ክፍያ የሚፈጽሙባቸው ትክክለኛ መረጃዎች
-MY_CBE_NAME = "Melkam Enyew Belete"
-MY_CBE_ACC = "1000462638454"
-
-MY_TELEBIRR_NAME = "Addis Alemayehu Anteneh"
+# የቴሌብር መረጃዎች (ለተጠቃሚው የሚታየው ስም እና ለ SMS ማረጋገጫ የሚያገለግለው የአባት ስም + ስልክ)
+MY_TELEBIRR_DISPLAY_NAME = "Addis"
+MY_TELEBIRR_FATHER_NAME = "Alemayehu"
 MY_TELEBIRR_ACC = "0981212774"
+
+INVALID_DATA_MSG = (
+    "የተሳሳተ መረጃ አስገብተዋል እባክዎ የተጠየቁትን ትክክለኛ መረጃ ያስገቡ።"
+)
+UNPAID_RECEIPT_MSG = (
+    "ገንዘቡን አላስገቡም እባክዎ ገንዘቡን ገቢ በማድረግ ትኬትዎን ይውሰዱ!"
+)
 
 DB_FILE = "users_db.json"
 USED_TXNS_FILE = "used_txns.json"
@@ -310,6 +315,17 @@ def get_main_keyboard():
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 
+def is_valid_phone_number(phone_str: str) -> bool:
+    digits_only = re.sub(r"[\s\-\+]", "", phone_str.strip())
+    if digits_only.startswith("251") and len(digits_only) == 12:
+        digits_only = "0" + digits_only[3:]
+    return (
+        digits_only.isdigit()
+        and len(digits_only) == 10
+        and digits_only.startswith("0")
+    )
+
+
 # -------------------------------------------------------------
 # AUTOMATIC BACKUP TO ADMIN
 # -------------------------------------------------------------
@@ -327,50 +343,44 @@ async def backup_database_to_admin(context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------------------------------------------------
-# VERIFICATION LOGIC
+# VERIFICATION LOGIC (TELEBIRR + NAME + FATHER NAME + PHONE + AMOUNT + TIME)
 # -------------------------------------------------------------
 def verify_receipt_text(
-    text: str, expected_amount: int, method: str
+    text: str, expected_amount: int
 ) -> Tuple[bool, str]:
+    if not text or not text.strip():
+        return False, UNPAID_RECEIPT_MSG
+
     clean_text = " ".join(text.lower().split())
 
-    if method == "CBE":
-        expected_name = MY_CBE_NAME.lower()
-        expected_acc = MY_CBE_ACC.lower()
-    else:
-        expected_name = MY_TELEBIRR_NAME.lower()
-        expected_acc = MY_TELEBIRR_ACC.lower()
+    first_name_token = MY_TELEBIRR_DISPLAY_NAME.lower()
+    father_name_token = MY_TELEBIRR_FATHER_NAME.lower()
+    expected_acc = MY_TELEBIRR_ACC.lower()
 
-    if expected_name not in clean_text or expected_acc not in clean_text:
-        return (
-            False,
-            "የክፍያ መረጃው (ስም ወይም የአካውንት/ስልክ ቁጥር) በደረሰኙ/SMS ውስጥ በትክክል አልተገኘም። እባክዎን በተሰጠው መረጃ መሰረት ገንዘቡን ገቢ አድርገው ትክክለኛውን SMS/ደረሰኝ ይላኩ።",
-        )
+    # በ SMS ውስጥ የስም (Addis) እና የአባት ስም (Alemayehu) እንዲሁም የቴሌብር ስልክ ቁጥር አብረው መኖራቸውን ማረጋገጥ
+    # ሰውየው "Addis" ብቻ ብሎ "Alemayehu" ሳይል ማታለል ቢሞክር ውድቅ ያደርጋል
+    has_first_name = re.search(rf"\b{re.escape(first_name_token)}\b", clean_text) is not None
+    has_father_name = re.search(rf"\b{re.escape(father_name_token)}\b", clean_text) is not None
+    has_acc = expected_acc in re.sub(r"[\s\-]", "", clean_text)
+
+    if not (has_first_name and has_father_name and has_acc):
+        return False, UNPAID_RECEIPT_MSG
 
     amount_str = f"{expected_amount:,}"
     amount_pattern = rf"\b({expected_amount}|{amount_str})(\.00)?\b"
     if not re.search(amount_pattern, text):
-        return (
-            False,
-            f"የተከፈለው የብር መጠን ከሚጠበቀው ({expected_amount} ETB) ጋር አይመሳሰልም። እባክዎን ትክክለኛውን መጠን ገቢ አድርገው ደረሰኙን ይላኩ።",
-        )
+        return False, UNPAID_RECEIPT_MSG
 
     # ሰዓት እና ደቂቃ (HH:MM) በደረሰኙ/SMS ውስጥ መኖሩን ማረጋገጥ
     time_match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", text)
     if not time_match:
-        return (
-            False,
-            "በደረሰኙ ወይም በ SMS ጽሑፍ ውስጥ የክፍያ ሰዓት እና ደቂቃ (ለምሳሌ 10:30) አልተገኘም። እባክዎን ሙሉውን የ SMS ጽሑፍ ይላኩ።",
-        )
+        return False, UNPAID_RECEIPT_MSG
 
     txn_match = re.search(r"\b(FT[A-Za-z0-9]{8,12}|[A-Za-z0-9]{10,14})\b", text)
     if txn_match:
         txn_id = txn_match.group(1).upper()
         if txn_id in used_txns:
-            return (
-                False,
-                "ይህ የክፍያ ማረጋገጫ ቀደም ብሎ ጥቅም ላይ ውሏል። እባክዎን አዲስ ክፍያ ፈጽመው ይሞክሩ።",
-            )
+            return False, UNPAID_RECEIPT_MSG
         save_used_txn(txn_id)
 
     return True, "ማረጋገጫው ተሳክቷል!"
@@ -493,7 +503,7 @@ async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # -------------------------------------------------------------
-# 🎟 TICKET BUYING FLOW (WALLET OR DEPOSIT)
+# 🎟 TICKET BUYING FLOW (WALLET OR TELEBIRR)
 # -------------------------------------------------------------
 async def start_buy_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -513,9 +523,6 @@ async def start_buy_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             ]
         )
-    keyboard.append(
-        [InlineKeyboardButton("CBE Birr / Bank", callback_data="dep_CBE")]
-    )
     keyboard.append(
         [InlineKeyboardButton("Telebirr", callback_data="dep_Telebirr")]
     )
@@ -543,7 +550,7 @@ async def deposit_method_selected(
         max_tickets = balance // TICKET_PRICE
         if max_tickets < 1:
             await query.edit_message_text(
-                f"በዋሌትዎ በቂ ባላንስ የለዎትም ({balance} ETB)። እባክዎን በ CBE ወይም Telebirr ይክፈሉ።"
+                f"በዋሌትዎ በቂ ባላንስ የለዎትም ({balance} ETB)። እባክዎን በ Telebirr ይክፈሉ።"
             )
             return ConversationHandler.END
 
@@ -555,7 +562,7 @@ async def deposit_method_selected(
         return WALLET_TICKET_COUNT
 
     await query.edit_message_text(
-        f"የመረጡት መንገድ፦ {method}\n"
+        f"የመረጡት መንገድ፦ Telebirr\n"
         f"የአንድ ትኬት ዋጋ፦ {TICKET_PRICE} ETB\n\n"
         "መቁረጥ የሚፈልጉትን የትኬት ብዛት በቁጥር ያስገቡ (ለምሳሌ፦ 1፣ 2፣ 3...)፦"
     )
@@ -567,9 +574,7 @@ async def wallet_ticket_count_received(
 ):
     text = update.message.text.strip()
     if not text.isdigit() or int(text) < 1:
-        await update.message.reply_text(
-            "እባክዎን የትኬት ብዛት ከ 1 በላይ የሆነ ቁጥር ብቻ ያስገቡ (ለምሳሌ፦ 1)፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return WALLET_TICKET_COUNT
 
     ticket_count = int(text)
@@ -580,11 +585,7 @@ async def wallet_ticket_count_received(
 
     current_bal = users_db[user_id].get("wallet_balance", 0)
     if total_cost > current_bal:
-        max_tickets = current_bal // TICKET_PRICE
-        await update.message.reply_text(
-            f"ለ {ticket_count} ትኬት {total_cost} ETB ያስፈልጋል፣ ነገር ግን በዋሌትዎ ያለው {current_bal} ETB ነው (እስከ {max_tickets} ትኬት መቁረጥ ይችላሉ)።\n"
-            "እባክዎን ትክክለኛውን የትኬት ብዛት እንደገና ያስገቡ፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return WALLET_TICKET_COUNT
 
     users_db[user_id]["wallet_balance"] = current_bal - total_cost
@@ -633,9 +634,7 @@ async def deposit_ticket_count_received(
 ):
     text = update.message.text.strip()
     if not text.isdigit() or int(text) < 1:
-        await update.message.reply_text(
-            "እባክዎን መቁረጥ የሚፈልጉትን የትኬት ብዛት ከ 1 በላይ በቁጥር ብቻ ያስገቡ (ለምሳሌ፦ 1)፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return DEPOSIT_TICKET_COUNT
 
     ticket_count = int(text)
@@ -654,32 +653,27 @@ async def deposit_ticket_count_received(
 async def deposit_phone_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
-    context.user_data["dep_phone"] = update.message.text.strip()
+    phone_input = update.message.text.strip()
+    if not is_valid_phone_number(phone_input):
+        await update.message.reply_text(INVALID_DATA_MSG)
+        return DEPOSIT_PHONE
 
-    method = context.user_data.get("dep_method", "CBE")
+    context.user_data["dep_phone"] = phone_input
+
     ticket_count = context.user_data.get("dep_ticket_count", 1)
     amount = context.user_data.get("dep_amount", TICKET_PRICE)
 
-    if method == "CBE":
-        payment_info = (
-            f"የክፍያ መረጃ (ንግድ ባንክ / CBE)\n\n"
-            f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
-            f"ጠቅላላ መጠን፦ {amount} ETB\n"
-            f"የአካውንት ቁጥር፦ {MY_CBE_ACC}\n"
-            f"የአካውንት ስም፦ {MY_CBE_NAME}"
-        )
-    else:
-        payment_info = (
-            f"የክፍያ መረጃ (ቴሌብር / Telebirr)\n\n"
-            f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
-            f"ጠቅላላ መጠን፦ {amount} ETB\n"
-            f"ስልክ ቁጥር፦ {MY_TELEBIRR_ACC}\n"
-            f"ስም፦ {MY_TELEBIRR_NAME}"
-        )
+    payment_info = (
+        f"የክፍያ መረጃ (ቴሌብር / Telebirr)\n\n"
+        f"የትኬት ብዛት፦ {ticket_count} ትኬት\n"
+        f"ጠቅላላ መጠን፦ {amount} ETB\n"
+        f"ስልክ ቁጥር፦ {MY_TELEBIRR_ACC}\n"
+        f"ስም፦ {MY_TELEBIRR_DISPLAY_NAME}"
+    )
 
     await update.message.reply_text(
         f"{payment_info}\n\n"
-        f"እባክዎን {amount} ETB ክፍያውን ፈጽመው የባንኩን/ቴሌብርን SMS ጽሁፍ ወይም ደረሰኝ (Photo) እዚህ ይላኩ፦"
+        f"እባክዎን {amount} ETB ክፍያውን ፈጽመው የቴሌብርን SMS ጽሁፍ ወይም ደረሰኝ (Photo) እዚህ ይላኩ፦"
     )
     return DEPOSIT_PROOF
 
@@ -695,16 +689,13 @@ async def deposit_proof_received(
     expected_amount = context.user_data.get(
         "dep_amount", ticket_count * TICKET_PRICE
     )
-    method = context.user_data.get("dep_method", "CBE")
     phone = context.user_data.get("dep_phone")
 
     extracted_text = ""
 
     if update.message.photo:
         if not OCR_AVAILABLE:
-            await update.message.reply_text(
-                "በምስል ማረጋገጥ በጊዜያዊነት አይሰራም። እባክዎን የባንክ ወይም የቴሌብር SMS ጽሁፉን ኮፒ አድርገው ይላኩ።"
-            )
+            await update.message.reply_text(INVALID_DATA_MSG)
             return DEPOSIT_PROOF
 
         await update.message.reply_text("ደረሰኝዎ በመመርመር ላይ ነው...")
@@ -716,19 +707,23 @@ async def deposit_proof_received(
             image = Image.open(photo_path)
             extracted_text = pytesseract.image_to_string(image)
         except Exception:
-            await update.message.reply_text(
-                "ደረሰኙን ማንበብ አልተቻለም። እባክዎን የትራንዛክሽን SMS ጽሁፉን ይላኩ።"
-            )
             if os.path.exists(photo_path):
                 os.remove(photo_path)
+            await update.message.reply_text(INVALID_DATA_MSG)
             return DEPOSIT_PROOF
 
         if os.path.exists(photo_path):
             os.remove(photo_path)
     elif update.message.text:
-        extracted_text = update.message.text
+        extracted_text = update.message.text.strip()
+        if not extracted_text:
+            await update.message.reply_text(INVALID_DATA_MSG)
+            return DEPOSIT_PROOF
+    else:
+        await update.message.reply_text(INVALID_DATA_MSG)
+        return DEPOSIT_PROOF
 
-    is_valid, msg = verify_receipt_text(extracted_text, expected_amount, method)
+    is_valid, msg = verify_receipt_text(extracted_text, expected_amount)
 
     if not is_valid:
         await update.message.reply_text(msg)
@@ -798,22 +793,12 @@ async def transfer_target_received(
 ):
     text = update.message.text.strip()
     if not text.isdigit():
-        await update.message.reply_text(
-            "የቴሌግራም ID ቁጥር ብቻ መሆን አለበት። እባክዎን እንደገና ያስገቡ፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return TRANSFER_TARGET_ID
 
     target_id = int(text)
-    if target_id not in users_db:
-        await update.message.reply_text(
-            "ይህ ተጠቃሚ በቦቱ ውስጥ አልተገኘም። እባክዎን IDውን አረጋግጠው እንደገና ያስገቡ፦"
-        )
-        return TRANSFER_TARGET_ID
-
-    if target_id == update.effective_user.id:
-        await update.message.reply_text(
-            "ወደራስዎ አካውንት ማስተላለፍ አይችሉም! እባክዎን የሌላ ሰው ID ያስገቡ፦"
-        )
+    if target_id not in users_db or target_id == update.effective_user.id:
+        await update.message.reply_text(INVALID_DATA_MSG)
         return TRANSFER_TARGET_ID
 
     context.user_data["transfer_target"] = target_id
@@ -825,10 +810,8 @@ async def transfer_amount_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     text = update.message.text.strip()
-    if not text.isdigit():
-        await update.message.reply_text(
-            "እባክዎን የብር መጠን በቁጥር ብቻ ያስገቡ፦"
-        )
+    if not text.isdigit() or int(text) < 1:
+        await update.message.reply_text(INVALID_DATA_MSG)
         return TRANSFER_AMOUNT
 
     amount = int(text)
@@ -836,9 +819,7 @@ async def transfer_amount_received(
     current_bal = users_db[user_id].get("wallet_balance", 0)
 
     if amount > current_bal:
-        await update.message.reply_text(
-            f"በቂ የዋሌት ባላንስ የለዎትም። አሁን ያሎት ባላንስ {current_bal} ETB ነው። እንደገና ያስገቡ፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return TRANSFER_AMOUNT
 
     context.user_data["transfer_amount"] = amount
@@ -856,9 +837,7 @@ async def transfer_pin_received(
     correct_pin = users_db[user_id].get("pin")
 
     if text != correct_pin:
-        await update.message.reply_text(
-            "የሚስጥር ቁጥርዎ ትክክል አይደለም። እባክዎን እንደገና ይሞክሩ፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return TRANSFER_PIN
 
     target_id = context.user_data["transfer_target"]
@@ -922,7 +901,12 @@ async def withdraw_method_selected(
 async def withdraw_account_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
-    context.user_data["withdraw_acc_info"] = update.message.text.strip()
+    acc_info = update.message.text.strip()
+    if len(acc_info) < 4:
+        await update.message.reply_text(INVALID_DATA_MSG)
+        return WITHDRAW_ACCOUNT_INFO
+
+    context.user_data["withdraw_acc_info"] = acc_info
     await update.message.reply_text("ማውጣት የሚፈልጉትን የብር መጠን ያስገቡ፦")
     return WITHDRAW_AMOUNT
 
@@ -931,10 +915,8 @@ async def withdraw_amount_received(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     text = update.message.text.strip()
-    if not text.isdigit():
-        await update.message.reply_text(
-            "እባክዎን የብር መጠን በቁጥር ብቻ ያስገቡ፦"
-        )
+    if not text.isdigit() or int(text) < 1:
+        await update.message.reply_text(INVALID_DATA_MSG)
         return WITHDRAW_AMOUNT
 
     amount = int(text)
@@ -942,9 +924,7 @@ async def withdraw_amount_received(
     current_bal = users_db[user_id].get("wallet_balance", 0)
 
     if amount > current_bal:
-        await update.message.reply_text(
-            f"በቂ ባላንስ የለዎትም። ያሎት ባላንስ {current_bal} ETB ነው። እንደገና ያስገቡ፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return WITHDRAW_AMOUNT
 
     context.user_data["withdraw_amount"] = amount
@@ -962,9 +942,7 @@ async def withdraw_pin_received(
     correct_pin = users_db[user_id].get("pin")
 
     if text != correct_pin:
-        await update.message.reply_text(
-            "የሚስጥር ቁጥርዎ ትክክል አይደለም። እባክዎን እንደገና ይሞክሩ፦"
-        )
+        await update.message.reply_text(INVALID_DATA_MSG)
         return WITHDRAW_PIN
 
     amount = context.user_data["withdraw_amount"]
