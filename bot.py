@@ -45,7 +45,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "6722504980"))
 CHANNEL_USERNAME = -1003865662998
 
 # የተጠቃሚዎች ክፍያ የሚፈጽሙባቸው ትክክለኛ መረጃዎች
-MY_CBE_NAME = "Melkam Enyew Belete
+MY_CBE_NAME = "Melkam Enyew Belete"
 CBE_ACC = "1000462638454"
 
 MY_TELEBIRR_NAME = "Addis"
