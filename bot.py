@@ -254,6 +254,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     first_name = update.effective_user.first_name or "ተጠቃሚ"
 
+    # በ referral link የመጣ ኮድ ካለ ለጊዜው መያዝ (ትኬት ሲቆርጥ ብቻ ኮሚሽን ይሰጣል)
+    if context.args and user_id not in users_db:
+        context.user_data["invited_by"] = context.args[0].strip()
+
     if user_id not in users_db:
         users_db[user_id] = {
             "first_name": first_name,
@@ -321,7 +325,7 @@ async def show_rewards(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    
+
     if user_id not in users_db:
         users_db[user_id] = {
             "first_name": update.effective_user.first_name or "ተጠቃሚ",
@@ -337,23 +341,29 @@ async def show_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_data = users_db.get(user_id, {})
     balance = user_data.get("wallet_balance", 0)
     ref_code = user_data.get("ref_code")
-    
+
     current_round = database_root.get("current_round", "round_1")
     user_tickets_dict = user_data.get("tickets", {})
-    
+
     if isinstance(user_tickets_dict, list):
         tickets = len(user_tickets_dict)
     else:
         tickets = len(user_tickets_dict.get(current_round, []))
 
     ref_display = f"{ref_code}" if ref_code else "ትኬት ሲቆርጡ የሚሰጥዎት ይሆናል"
+    bot_username = context.bot.username
+    ref_link_line = (
+        f"\nየሪፈራል ሊንክ፦ https://t.me/{bot_username}?start={ref_code}"
+        if (ref_code and bot_username)
+        else ""
+    )
 
     msg = (
         f"የእርስዎ አካውንት መረጃ\n\n"
         f"የእርስዎ ID፦ {user_id}\n"
         f"የዋሌት መጠን፦ {balance} ETB\n"
         f"የቆረጡት ትኬት ብዛት ({current_round})፦ {tickets}\n"
-        f"የእርስዎ ሪፈራል ኮድ፦ {ref_display}"
+        f"የእርስዎ ሪፈራል ኮድ፦ {ref_display}{ref_link_line}"
     )
     await update.message.reply_text(msg)
 
@@ -415,7 +425,7 @@ async def deposit_ref_code_received(
 
     method = context.user_data.get("dep_method", "CBE")
     amount = context.user_data.get("dep_amount", 0)
-    
+
     if method == "CBE":
         payment_info = (
             f"የክፍያ መረጃ (ንግድ ባንክ)\n\n"
@@ -485,25 +495,33 @@ async def deposit_proof_received(
     ticket_no = generate_ticket_number()
     users_db[user_id]["wallet_balance"] += expected_amount
     users_db[user_id]["phone"] = phone
-    
+
     current_round = database_root.get("current_round", "round_1")
     if "tickets" not in users_db[user_id]:
         users_db[user_id]["tickets"] = {}
     if isinstance(users_db[user_id]["tickets"], list):
         old_list = users_db[user_id]["tickets"]
         users_db[user_id]["tickets"] = {current_round: old_list}
-        
+
     users_db[user_id]["tickets"].setdefault(current_round, []).append(ticket_no)
 
     if not users_db[user_id].get("ref_code"):
         users_db[user_id]["ref_code"] = generate_ref_code(user_id)
 
     my_ref_code = users_db[user_id]["ref_code"]
+    bot_username = context.bot.username
+    my_ref_link = (
+        f"https://t.me/{bot_username}?start={my_ref_code}"
+        if bot_username
+        else my_ref_code
+    )
+
+    effective_ref = used_ref_code or context.user_data.get("invited_by")
 
     ref_owner_id = None
-    if used_ref_code:
+    if effective_ref:
         for uid, udata in users_db.items():
-            if udata.get("ref_code") == used_ref_code and uid != user_id:
+            if udata.get("ref_code") == effective_ref and int(uid) != user_id:
                 ref_owner_id = uid
                 users_db[uid]["wallet_balance"] += 10
                 users_db[uid]["referred_count"] = (
@@ -512,18 +530,22 @@ async def deposit_proof_received(
                 try:
                     await context.bot.send_message(
                         chat_id=uid,
-                        text="በሪፈራል ኮድዎ ሌላ ሰው ትኬት ስለቆረጠ 10 ETB ኮሚሽን ወደ ዋሌትዎ ገቢ ሆኗል!",
+                        text="በሪፈራል ሊንክ/ኮድዎ ሌላ ሰው ትኬት ስለቆረጠ 10 ETB ኮሚሽን ወደ ዋሌትዎ ገቢ ሆኗል!",
                     )
                 except Exception:
                     pass
                 break
+
+    if ref_owner_id is not None:
+        context.user_data.pop("invited_by", None)
 
     save_db()
 
     await update.message.reply_text(
         f"ክፍያዎ ተረጋግጦ ትኬትዎ ተቆርጧል!\n\n"
         f"የእጣ ቁጥር ({current_round})፦ {ticket_no}\n"
-        f"የእርስዎ ሪፈራል ኮድ፦ {my_ref_code}\n\n"
+        f"የእርስዎ ሪፈራል ኮድ፦ {my_ref_code}\n"
+        f"የእርስዎ ሪፈራል ሊንክ፦\n{my_ref_link}\n\n"
         f"መልካም እድል!",
         reply_markup=get_main_keyboard(),
     )
@@ -786,7 +808,7 @@ async def post_channel_updates(context: ContextTypes.DEFAULT_TYPE):
             t_count = len(user_tickets)
         else:
             t_count = len(user_tickets.get(current_round, []))
-            
+
         if t_count > 0:
             ticket_buyers.append(f"• {name} (የቲኬት ብዛት፦ {t_count})")
 
@@ -843,16 +865,16 @@ async def draw_winner(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     current_round = database_root.get("current_round", "round_1")
     all_tickets = []
-    
+
     for uid, udata in users_db.items():
         user_tickets = udata.get("tickets", {})
-        
+
         round_tickets = []
         if isinstance(user_tickets, list):
             round_tickets = user_tickets
         elif isinstance(user_tickets, dict):
             round_tickets = user_tickets.get(current_round, [])
-            
+
         for tkt in round_tickets:
             all_tickets.append(
                 (
@@ -902,11 +924,11 @@ async def draw_winner(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "winner_ticket": winning_ticket,
         "winner_id": winner_uid
     })
-    
+
     round_num = int(current_round.replace("round_", "")) + 1
     database_root["current_round"] = f"round_{round_num}"
     save_db()
-    
+
     await update.message.reply_text(
         f"አዲስ ዙር ({database_root['current_round']}) ተጀምሯል! የቀድሞዎቹ ትኬቶች ተዘግተዋል አዲሶቹ ተጠቃሚዎች መሳተፍ ይችላሉ።"
     )
@@ -923,7 +945,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
             total_tickets += len(ut)
         elif isinstance(ut, dict):
             total_tickets += len(ut.get(current_round, []))
-            
+
     total_users = len(users_db)
 
     msg = (
